@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -734,5 +735,237 @@ func TestPollerCompletedState_SlowStateUpdateIsCounted(t *testing.T) {
 	}
 	if prCreated != 1 {
 		t.Errorf("OnPRCreated calls = %d, want 1", prCreated)
+	}
+}
+
+// fakeProcessedStore is an in-memory core.ProcessedStore that counts its calls.
+type fakeProcessedStore struct {
+	mu               sync.Mutex
+	marked           map[string]bool
+	marks            map[string]int
+	isProcessedCalls int
+	isProcessedErr   error
+}
+
+func newFakeProcessedStore() *fakeProcessedStore {
+	return &fakeProcessedStore{marked: make(map[string]bool), marks: make(map[string]int)}
+}
+
+func (s *fakeProcessedStore) Mark(_, _, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.marked[id] = true
+	s.marks[id]++
+	return nil
+}
+
+func (s *fakeProcessedStore) Unmark(_, _, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.marked, id)
+	return nil
+}
+
+func (s *fakeProcessedStore) IsProcessed(_, _, id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.isProcessedCalls++
+	if s.isProcessedErr != nil {
+		return false, s.isProcessedErr
+	}
+	return s.marked[id], nil
+}
+
+func (s *fakeProcessedStore) Load(_, _ string) (map[string]time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]time.Time, len(s.marked))
+	for id := range s.marked {
+		out[id] = time.Time{}
+	}
+	return out, nil
+}
+
+func (s *fakeProcessedStore) counts(id string) (marks, isProcessedCalls int, marked bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.marks[id], s.isProcessedCalls, s.marked[id]
+}
+
+// rerunCase is one work item of one project, a poller over it, and a count of
+// its runs.
+type rerunCase struct {
+	t     *testing.T
+	fake  *fakePlane
+	p     *Poller
+	logs  *syncBuffer
+	runMu sync.Mutex
+	runs  int
+}
+
+// newRerunCase builds a rerunCase; store may be nil for a poller with no store.
+func newRerunCase(t *testing.T, store core.ProcessedStore) *rerunCase {
+	t.Helper()
+	c := &rerunCase{t: t, fake: newFakePlane(t), logs: &syncBuffer{}}
+	c.fake.labels["proj-a"] = projectLabelsFor("a")
+	c.fake.items["proj-a"] = []WorkItem{{ID: "wi-1", Name: "One", ProjectID: "proj-a", LabelIDs: []string{"a-pilot"}}}
+	srv := httptest.NewServer(c.fake)
+	t.Cleanup(srv.Close)
+
+	logger := slog.New(slog.NewTextHandler(c.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	client := NewClient(srv.URL, testutil.FakePlaneAPIKey, WithClientLogger(logger))
+	cfg := &Config{WorkspaceSlug: "ws", ProjectIDs: []string{"proj-a"}}
+	opts := []PollerOption{
+		WithPollerLogger(logger),
+		WithOnIssue(func(_ context.Context, _ *WorkItem) (*core.IssueResult, error) {
+			c.runMu.Lock()
+			c.runs++
+			c.runMu.Unlock()
+			return &core.IssueResult{Success: true}, nil
+		}),
+	}
+	if store != nil {
+		opts = append(opts, WithProcessedStore(store))
+	}
+	c.p = NewPoller(client, cfg, time.Hour, opts...)
+	if err := c.p.cacheLabelIDs(context.Background()); err != nil {
+		t.Fatalf("cacheLabelIDs: %v", err)
+	}
+	return c
+}
+
+// poll runs one poll and waits until each run it dispatched has returned, so
+// the done label request of a run is in before the test asserts.
+func (c *rerunCase) poll() {
+	c.p.checkForNewIssues(context.Background())
+	c.p.activeWg.Wait()
+}
+
+func (c *rerunCase) runCount() int {
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
+	return c.runs
+}
+
+// runOnceAndFinish runs the work item one time, then polls again with the done
+// label on it and checks that the second poll gives no run.
+func (c *rerunCase) runOnceAndFinish() {
+	c.t.Helper()
+	c.poll()
+	if n := c.runCount(); n != 1 {
+		c.t.Fatalf("runs after first poll = %d, want 1", n)
+	}
+	c.fake.mu.Lock()
+	labels := c.fake.items["proj-a"][0].LabelIDs
+	c.fake.mu.Unlock()
+	if !slices.Contains(labels, "a-done") {
+		c.t.Fatalf("labels after run = %v, want the done label", labels)
+	}
+	c.poll()
+	if n := c.runCount(); n != 1 {
+		c.t.Fatalf("runs after poll with done label = %d, want 1", n)
+	}
+}
+
+// takeStatusLabelsOff sets the labels of the work item to the trigger label only.
+func (c *rerunCase) takeStatusLabelsOff() {
+	c.fake.mu.Lock()
+	c.fake.items["proj-a"][0].LabelIDs = []string{"a-pilot"}
+	c.fake.mu.Unlock()
+}
+
+func TestPollerRunsAgainAfterStoreUnmark(t *testing.T) {
+	store := newFakeProcessedStore()
+	c := newRerunCase(t, store)
+	c.runOnceAndFinish()
+
+	c.takeStatusLabelsOff()
+	if err := store.Unmark("plane", "", "wi-1"); err != nil {
+		t.Fatalf("Unmark: %v", err)
+	}
+	c.poll()
+
+	if n := c.runCount(); n != 2 {
+		t.Errorf("runs after unmark = %d, want 2", n)
+	}
+	marks, _, marked := store.counts("wi-1")
+	if marks != 2 || !marked {
+		t.Errorf("store marks = %d, marked = %v; want 2, true", marks, marked)
+	}
+}
+
+func TestPollerNoSecondRunWhileStoreMarks(t *testing.T) {
+	store := newFakeProcessedStore()
+	c := newRerunCase(t, store)
+	c.runOnceAndFinish()
+
+	c.takeStatusLabelsOff()
+	c.poll()
+
+	if n := c.runCount(); n != 1 {
+		t.Errorf("runs = %d, want 1", n)
+	}
+	if _, calls, _ := store.counts("wi-1"); calls == 0 {
+		t.Errorf("IsProcessed calls = 0, want the store asked")
+	}
+}
+
+func TestPollerNoSecondRunWithStatusLabel(t *testing.T) {
+	store := newFakeProcessedStore()
+	c := newRerunCase(t, store)
+	c.runOnceAndFinish()
+
+	if err := store.Unmark("plane", "", "wi-1"); err != nil {
+		t.Fatalf("Unmark: %v", err)
+	}
+	c.poll()
+
+	if n := c.runCount(); n != 1 {
+		t.Errorf("runs = %d, want 1", n)
+	}
+	if _, calls, _ := store.counts("wi-1"); calls != 0 {
+		t.Errorf("IsProcessed calls = %d, want 0", calls)
+	}
+}
+
+func TestPollerStoreErrorKeepsItemProcessed(t *testing.T) {
+	store := newFakeProcessedStore()
+	c := newRerunCase(t, store)
+	c.runOnceAndFinish()
+
+	c.takeStatusLabelsOff()
+	store.mu.Lock()
+	store.isProcessedErr = errors.New("store down")
+	store.mu.Unlock()
+	c.poll()
+	c.poll()
+
+	if n := c.runCount(); n != 1 {
+		t.Errorf("runs = %d, want 1", n)
+	}
+	if _, calls, _ := store.counts("wi-1"); calls != 2 {
+		t.Errorf("IsProcessed calls = %d, want 2", calls)
+	}
+	warnings := 0
+	for _, line := range strings.Split(c.logs.String(), "\n") {
+		if strings.Contains(line, "level=WARN") && strings.Contains(line, "Failed to check processed store") && strings.Contains(line, "id=wi-1") {
+			warnings++
+		}
+	}
+	if warnings != 1 {
+		t.Errorf("store warnings = %d, want 1; logs:\n%s", warnings, c.logs.String())
+	}
+}
+
+func TestPollerNoStoreNoSecondRun(t *testing.T) {
+	c := newRerunCase(t, nil)
+	c.runOnceAndFinish()
+
+	c.takeStatusLabelsOff()
+	c.poll()
+	c.poll()
+
+	if n := c.runCount(); n != 1 {
+		t.Errorf("runs = %d, want 1", n)
 	}
 }
