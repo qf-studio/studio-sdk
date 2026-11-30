@@ -72,6 +72,8 @@ type Poller struct {
 
 	// Persistent processed store (optional)
 	processedStore core.ProcessedStore
+	// Work item IDs whose store question failed once (later failures log at Debug).
+	storeCheckFailed map[string]bool // protected by mu
 
 	// State UUID cache (resolved on startup by group)
 	// Maps project ID → state UUID for started/completed groups.
@@ -152,6 +154,8 @@ func NewPoller(client *Client, config *Config, interval time.Duration, opts ...P
 		interval:  interval,
 		processed: make(map[string]bool),
 		logger:    slog.Default(),
+
+		storeCheckFailed: make(map[string]bool),
 
 		labelIDs:          make(map[string]labelSet),
 		labelLookupFailed: make(map[labelLookupKey]bool),
@@ -469,7 +473,19 @@ func (p *Poller) checkForNewIssues(ctx context.Context) {
 		p.mu.RUnlock()
 
 		if processed {
-			continue
+			// The host can open a finished work item for a second run: it takes
+			// the status labels off and unmarks the item in the store. Ask the
+			// store only for an item with no status label; an item that ran has
+			// one, so this set is small in normal work.
+			if p.hasStatusLabel(&item) || !p.reopenedInStore(item.ID) {
+				continue
+			}
+			p.mu.Lock()
+			delete(p.processed, item.ID)
+			p.mu.Unlock()
+			p.logger.Info("Work item unmarked in store; running it again",
+				slog.String("id", item.ID),
+			)
 		}
 
 		// Skip if has status label (in-progress, done, or failed)
@@ -640,6 +656,32 @@ func (p *Poller) markProcessed(id string) {
 			p.logger.Warn("Failed to persist processed issue", slog.String("id", id), slog.Any("error", err))
 		}
 	}
+}
+
+// reopenedInStore reports whether the processed store no longer marks a work
+// item. With no store, or when the store fails, the item counts as still
+// processed; the first failure for an item logs a Warn, a repeat logs at Debug.
+func (p *Poller) reopenedInStore(id string) bool {
+	if p.processedStore == nil {
+		return false
+	}
+	marked, err := p.processedStore.IsProcessed("plane", "", id)
+	if err != nil {
+		p.mu.Lock()
+		repeat := p.storeCheckFailed[id]
+		p.storeCheckFailed[id] = true
+		p.mu.Unlock()
+		if repeat {
+			p.logger.Debug("Failed to check processed store for work item", slog.String("id", id), slog.Any("error", err))
+		} else {
+			p.logger.Warn("Failed to check processed store for work item", slog.String("id", id), slog.Any("error", err))
+		}
+		return false
+	}
+	p.mu.Lock()
+	delete(p.storeCheckFailed, id)
+	p.mu.Unlock()
+	return !marked
 }
 
 // IsProcessed checks if a work item has been processed.
