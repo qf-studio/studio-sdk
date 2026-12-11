@@ -24,8 +24,9 @@ sdk/
     skipreason/    Shared poller skip-reason constants + metrics interface
     text/          Untrusted-text sanitization (prompt-injection defense)
   integrations/    One package per connector
-    asana/  azuredevops/  discord/  github/  gitlab/
-    jira/   linear/       plane/    slack/   telegram/
+    asana/  azuredevops/  discord/  forgejo/  github/
+    gitlab/ jira/         linear/   plane/    slack/
+    telegram/
   doc.go           Package-level docs
 ```
 

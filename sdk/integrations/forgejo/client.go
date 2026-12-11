@@ -150,21 +150,42 @@ func (c *Client) CreatePR(ctx context.Context, sourceBranch, targetBranch, title
 
 	var ae *apiError
 	if errors.As(err, &ae) && ae.statusCode == http.StatusConflict {
-		if existingURL, findErr := c.findOpenPRURL(ctx, sourceBranch); findErr == nil && existingURL != "" {
+		existingURL, findErr := c.findOpenPRURL(ctx, sourceBranch)
+		if findErr != nil {
+			return "", fmt.Errorf("forgejo PR creation failed: %w; lookup of the open PR failed: %w", err, findErr)
+		}
+		if existingURL != "" {
 			return existingURL, nil
 		}
 	}
-	return "", fmt.Errorf("Forgejo PR creation failed: %w", err)
+	return "", fmt.Errorf("forgejo PR creation failed: %w", err)
 }
 
+const (
+	// openPRPageSize is the page size of the open PR lookup. Forgejo caps
+	// the page size on the server (50 by default).
+	openPRPageSize = 50
+	// openPRMaxPages bounds the open PR lookup.
+	openPRMaxPages = 40
+)
+
+// findOpenPRURL returns the HTML URL of the open PR whose head is
+// sourceBranch, or "" when no page holds one. It reads each page until an
+// empty page, up to openPRMaxPages.
 func (c *Client) findOpenPRURL(ctx context.Context, sourceBranch string) (string, error) {
-	var prs []PullRequest
-	if err := c.doRequest(ctx, http.MethodGet, c.repoPath("/pulls?state=open&limit=50"), nil, &prs); err != nil {
-		return "", err
-	}
-	for _, pr := range prs {
-		if pr.Head != nil && (pr.Head.Ref == sourceBranch || pr.Head.Label == sourceBranch) {
-			return pr.HTMLURL, nil
+	for page := 1; page <= openPRMaxPages; page++ {
+		var prs []PullRequest
+		path := c.repoPath(fmt.Sprintf("/pulls?state=open&limit=%d&page=%d", openPRPageSize, page))
+		if err := c.doRequest(ctx, http.MethodGet, path, nil, &prs); err != nil {
+			return "", err
+		}
+		if len(prs) == 0 {
+			return "", nil
+		}
+		for _, pr := range prs {
+			if pr.Head != nil && (pr.Head.Ref == sourceBranch || pr.Head.Label == sourceBranch) {
+				return pr.HTMLURL, nil
+			}
 		}
 	}
 	return "", nil
