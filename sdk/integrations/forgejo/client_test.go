@@ -3,10 +3,13 @@ package forgejo
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
+	"net/url"
 	"testing"
+
+	"github.com/qf-studio/studio-sdk/sdk/testutil"
 )
 
 func TestNewClient_Validation(t *testing.T) {
@@ -95,19 +98,44 @@ func TestClient_CreatePR_ConflictRecoversExisting(t *testing.T) {
 	}
 }
 
-func TestClient_CreatePR_ErrorDoesNotLeakToken(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"message":"token invalid"}`))
-	}))
-	defer srv.Close()
+// TestClient_ErrorsDoNotLeakToken covers the worst cases: a transport error
+// that prints the full request, and a server that echoes the request (with
+// the Authorization header) in the error body.
+func TestClient_ErrorsDoNotLeakToken(t *testing.T) {
+	ctx := context.Background()
+	var texts []string
 
-	c, _ := NewClient("super-secret-xyz", "example-org/service", srv.URL)
-	_, err := c.CreatePR(context.Background(), "a", "main", "t", "b")
-	if err == nil {
-		t.Fatal("expected error")
+	collect := func(err error) {
+		t.Helper()
+		texts = append(texts, testutil.ErrText(t, err))
 	}
-	if strings.Contains(err.Error(), "super-secret-xyz") {
-		t.Fatalf("error leaked token: %v", err)
+
+	failing, err := NewClient(testutil.CanaryToken, "example-org/service", "https://fg.example.com",
+		WithHTTPClient(&http.Client{Transport: testutil.FailingTransport()}))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
 	}
+	_, err = failing.GetRepo(ctx)
+	collect(err)
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		t.Fatalf("errors.As(err, *url.Error) = false; err = %v", err)
+	}
+	texts = append(texts, urlErr.Error())
+	_, err = failing.CreatePR(ctx, "a", "main", "t", "b")
+	collect(err)
+
+	for _, status := range []int{http.StatusUnauthorized, http.StatusConflict, http.StatusInternalServerError} {
+		srv := testutil.EchoServer(t, status)
+		echo, err := NewClient(testutil.CanaryToken, "example-org/service", srv.URL)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		_, err = echo.GetRepo(ctx)
+		collect(err)
+		_, err = echo.CreatePR(ctx, "a", "main", "t", "b")
+		collect(err)
+	}
+
+	testutil.AssertNoCanaryLeak(t, testutil.CanaryToken, texts...)
 }

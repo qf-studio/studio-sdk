@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/qf-studio/studio-sdk/sdk/util/text/redact"
 )
 
 // Client is a Forgejo/Gitea REST API v1 client.
@@ -94,7 +96,9 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body interf
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to execute request: %w", err)
+		// A transport error can print the request it failed on, and the
+		// request carries the token in the Authorization header.
+		return redact.Error(fmt.Errorf("failed to execute request: %w", err), c.token)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -104,7 +108,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body interf
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &apiError{statusCode: resp.StatusCode, body: string(respBody)}
+		return &apiError{statusCode: resp.StatusCode, body: redact.Text(string(respBody), c.token)}
 	}
 
 	if result != nil && len(respBody) > 0 {
