@@ -52,6 +52,21 @@ go test ./sdk/core -run TestPublicAPILocked -update
 Commit the regenerated `api.golden` alongside the change, and call out the
 contract break in the commit message (see below).
 
+## PollerDeps conformance
+
+A host passes `core.PollerDeps` to `NewPoller` of each adapter. An adapter that
+does not read a field drops it with no error. `TestPollerDepsBridged`
+(`sdk/core/pollerdeps_conformance_test.go`) reads the source of each adapter and
+fails when a bridge does not read a field, unless `pollerDepsKnownDrops` lists
+that field for that adapter.
+
+- When you add a field to `PollerDeps`, bridge it in each adapter it applies to.
+  Add it to `pollerDepsKnownDrops` for each adapter that does not bridge it.
+- When you bridge a field in an adapter, remove its entry from
+  `pollerDepsKnownDrops` in the same change.
+
+Each entry in `pollerDepsKnownDrops` is a known gap, not a design decision.
+
 ## Commits
 
 Conventional Commits: `type(scope): description`, where `scope` is the package
