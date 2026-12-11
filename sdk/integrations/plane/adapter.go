@@ -53,6 +53,7 @@ func (a *Adapter) NewPoller(deps core.PollerDeps) core.Poller {
 		a.config.BaseURL,
 		a.config.APIKey,
 		WithWorkspaceSlug(a.config.WorkspaceSlug),
+		WithClientLogger(deps.Logger),
 	)
 
 	interval := 5 * time.Minute
@@ -70,6 +71,9 @@ func (a *Adapter) NewPoller(deps core.PollerDeps) core.Poller {
 	if deps.ProcessedStore != nil {
 		opts = append(opts, WithProcessedStore(deps.ProcessedStore))
 	}
+	if deps.Logger != nil {
+		opts = append(opts, WithPollerLogger(deps.Logger))
+	}
 	if deps.MaxConcurrent > 0 {
 		opts = append(opts, WithMaxConcurrent(deps.MaxConcurrent))
 	}
@@ -78,6 +82,9 @@ func (a *Adapter) NewPoller(deps core.PollerDeps) core.Poller {
 		opts = append(opts, WithOnPRCreated(func(ev core.PRCreatedEvent) {
 			fn(ev)
 		}))
+	}
+	if a.config.CompletedStateAtMerge {
+		opts = append(opts, WithCompletedStateAtMerge())
 	}
 
 	return NewPoller(client, a.config, interval, opts...)

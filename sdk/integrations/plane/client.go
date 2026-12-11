@@ -6,10 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/qf-studio/studio-sdk/sdk/util/text/redact"
 )
 
 // Client is a Plane.so REST API client.
@@ -21,6 +25,7 @@ type Client struct {
 	httpClient       *http.Client
 	workspaceSlug    string // optional: used by CreateIssue (SubIssueCreator)
 	defaultProjectID string // optional: fallback project for CreateIssue
+	logger           *slog.Logger
 }
 
 // ClientOption configures the Client.
@@ -47,6 +52,16 @@ func WithDefaultProjectID(projectID string) ClientOption {
 	}
 }
 
+// WithClientLogger sets the logger for the client. A nil logger keeps the
+// default (slog.Default()).
+func WithClientLogger(logger *slog.Logger) ClientOption {
+	return func(c *Client) {
+		if logger != nil {
+			c.logger = logger
+		}
+	}
+}
+
 // NewClient creates a new Plane API client.
 // baseURL should be e.g. "https://api.plane.so" (no trailing slash).
 func NewClient(baseURL, apiKey string, opts ...ClientOption) *Client {
@@ -57,6 +72,7 @@ func NewClient(baseURL, apiKey string, opts ...ClientOption) *Client {
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
+		logger: slog.Default(),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -90,7 +106,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body interf
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to execute request: %w", err)
+		return c.redactErr(fmt.Errorf("failed to execute request: %w", err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -116,7 +132,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body interf
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(respBody))
+		return fmt.Errorf("API error (status %d): %s", resp.StatusCode, redact.Text(string(respBody), c.apiKey))
 	}
 
 	if result != nil && len(respBody) > 0 {
@@ -128,24 +144,92 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body interf
 	return nil
 }
 
+// redactErr masks the API key in err. The key is sent in the X-API-Key
+// header, and a transport error can print the request it failed on.
+// errors.Is and errors.As on the returned error keep their results; a
+// *url.Error they hand out is masked too.
+func (c *Client) redactErr(err error) error {
+	return redact.Error(err, c.apiKey)
+}
+
 // workItemsBase returns the base path for work-items endpoints.
 func workItemsBase(workspaceSlug, projectID string) string {
 	return fmt.Sprintf("/api/v1/workspaces/%s/projects/%s/work-items", workspaceSlug, projectID)
 }
 
-// ListWorkItems fetches work items for a project, optionally filtered by label ID.
-// Pass empty labelID to list all work items.
-func (c *Client) ListWorkItems(ctx context.Context, workspaceSlug, projectID, labelID string) ([]WorkItem, error) {
-	path := workItemsBase(workspaceSlug, projectID) + "/"
-	if labelID != "" {
-		path += "?label=" + labelID
-	}
+// workItemsPerPage is the page size asked of the Plane API (its maximum).
+const workItemsPerPage = 100
 
-	var resp paginatedResponse
-	if err := c.doRequest(ctx, http.MethodGet, path, nil, &resp); err != nil {
-		return nil, err
+// maxWorkItemPages caps the pages one ListWorkItems call reads.
+const maxWorkItemPages = 50
+
+// ListWorkItems fetches work items for a project, optionally filtered by label ID.
+// It follows the response cursor until the last page, or until
+// maxWorkItemPages pages are read; then it returns the items read so far and
+// logs a Warn. A page with an empty body, no "results" key or "results":null
+// holds no items and ends the list. An error on any page returns the error
+// and no items.
+func (c *Client) ListWorkItems(ctx context.Context, workspaceSlug, projectID, labelID string) ([]WorkItem, error) {
+	base := workItemsBase(workspaceSlug, projectID) + "/"
+
+	items := []WorkItem{}
+	cursor := ""
+	for page := 0; ; page++ {
+		if page == maxWorkItemPages {
+			c.logger.Warn("Plane work item list reached the page limit; returning the items read so far",
+				slog.String("project_id", projectID),
+				slog.Int("page_limit", maxWorkItemPages))
+			return items, nil
+		}
+
+		query := url.Values{}
+		query.Set("per_page", strconv.Itoa(workItemsPerPage))
+		if labelID != "" {
+			query.Set("label", labelID)
+		}
+		if cursor != "" {
+			query.Set("cursor", cursor)
+		}
+
+		// Decode the page item by item so one work item that does not decode
+		// is skipped instead of failing the whole page.
+		var resp struct {
+			Results         json.RawMessage `json:"results"`
+			NextCursor      string          `json:"next_cursor"`
+			NextPageResults bool            `json:"next_page_results"`
+		}
+		if err := c.doRequest(ctx, http.MethodGet, base+"?"+query.Encode(), nil, &resp); err != nil {
+			return nil, err
+		}
+		if len(resp.Results) == 0 || string(resp.Results) == "null" {
+			return items, nil
+		}
+		var raws []json.RawMessage
+		if err := json.Unmarshal(resp.Results, &raws); err != nil {
+			return nil, fmt.Errorf("failed to parse response: %w", err)
+		}
+
+		for _, raw := range raws {
+			var item WorkItem
+			if err := json.Unmarshal(raw, &item); err != nil {
+				var ref struct {
+					ID string `json:"id"`
+				}
+				_ = json.Unmarshal(raw, &ref)
+				c.logger.Warn("Skipping Plane work item that does not decode",
+					slog.String("project_id", projectID),
+					slog.String("work_item_id", ref.ID),
+					slog.Any("error", err))
+				continue
+			}
+			items = append(items, item)
+		}
+
+		if !resp.NextPageResults || resp.NextCursor == "" {
+			return items, nil
+		}
+		cursor = resp.NextCursor
 	}
-	return resp.Results, nil
 }
 
 // GetWorkItem fetches a single work item by ID.

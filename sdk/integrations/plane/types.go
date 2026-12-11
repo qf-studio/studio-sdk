@@ -1,6 +1,12 @@
 package plane
 
-import "time"
+import (
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
 
 // Config holds Plane.so adapter configuration.
 type Config struct {
@@ -12,6 +18,12 @@ type Config struct {
 	ProjectIDs    []string       `yaml:"project_ids"`
 	TriggerLabel  string         `yaml:"trigger_label"` // Label that marks a work item for the host to pick up (default: "pilot")
 	Polling       *PollingConfig `yaml:"polling,omitempty"`
+	// CompletedStateAtMerge makes the poller built by Adapter.NewPoller leave
+	// the state of a work item alone when a successful run opened a pull
+	// request; the caller sets the completed state at the merge (see
+	// WithCompletedStateAtMerge). The default (false) keeps the behaviour of
+	// today: a successful run moves the work item to the completed state.
+	CompletedStateAtMerge bool `yaml:"completed_state_at_merge"`
 }
 
 // PollingConfig holds polling configuration for the Plane adapter.
@@ -51,6 +63,47 @@ const (
 	PriorityMedium Priority = 3
 	PriorityLow    Priority = 4
 )
+
+// UnmarshalJSON decodes Plane priority from either string ("none", "low", "medium", "high", "urgent")
+// or integer (0..4) values, as well as null/empty string.
+func (p *Priority) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		*p = PriorityNone
+		return nil
+	}
+	if s[0] == '"' {
+		var str string
+		if err := json.Unmarshal(data, &str); err != nil {
+			return err
+		}
+		switch strings.ToLower(strings.TrimSpace(str)) {
+		case "", "none":
+			*p = PriorityNone
+		case "low":
+			*p = PriorityLow
+		case "medium":
+			*p = PriorityMedium
+		case "high":
+			*p = PriorityHigh
+		case "urgent":
+			*p = PriorityUrgent
+		default:
+			if n, err := strconv.Atoi(str); err == nil {
+				*p = Priority(n)
+				return nil
+			}
+			return fmt.Errorf("plane: unknown priority %q", str)
+		}
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(data, &n); err != nil {
+		return err
+	}
+	*p = Priority(n)
+	return nil
+}
 
 // WorkItem represents a Plane work item (formerly "issue").
 // Uses /work-items/ API endpoints (NOT deprecated /issues/).
@@ -95,8 +148,10 @@ type Comment struct {
 
 // paginatedResponse wraps paginated API responses from Plane.
 type paginatedResponse struct {
-	Results    []WorkItem `json:"results"`
-	TotalCount int        `json:"total_count"`
+	Results         []WorkItem `json:"results"`
+	TotalCount      int        `json:"total_count"`
+	NextCursor      string     `json:"next_cursor"`
+	NextPageResults bool       `json:"next_page_results"`
 }
 
 // statesResponse wraps the states list API response.

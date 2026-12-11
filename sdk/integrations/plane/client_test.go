@@ -1,10 +1,16 @@
 package plane
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/qf-studio/studio-sdk/sdk/testutil"
@@ -39,7 +45,7 @@ func TestListWorkItems(t *testing.T) {
 		{
 			name:     "without label filter",
 			labelID:  "",
-			wantPath: "/api/v1/workspaces/ws/projects/proj-1/work-items/",
+			wantPath: "/api/v1/workspaces/ws/projects/proj-1/work-items/?per_page=100",
 			items: []WorkItem{
 				{ID: "wi-1", Name: "First"},
 				{ID: "wi-2", Name: "Second"},
@@ -49,7 +55,7 @@ func TestListWorkItems(t *testing.T) {
 		{
 			name:     "with label filter",
 			labelID:  "lbl-abc",
-			wantPath: "/api/v1/workspaces/ws/projects/proj-1/work-items/?label=lbl-abc",
+			wantPath: "/api/v1/workspaces/ws/projects/proj-1/work-items/?label=lbl-abc&per_page=100",
 			items: []WorkItem{
 				{ID: "wi-3", Name: "Filtered"},
 			},
@@ -83,6 +89,305 @@ func TestListWorkItems(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestListWorkItemsSkipsAnItemThatDoesNotDecode(t *testing.T) {
+	tests := []struct {
+		name      string
+		body      string
+		wantIDs   []string
+		wantWarns int
+		wantInLog string
+		wantErr   bool
+	}{
+		{
+			name: "second item has a field of a wrong type",
+			body: `{"results":[` +
+				`{"id":"wi-1","name":"First","priority":"high"},` +
+				`{"id":"wi-2","name":42,"priority":"low"},` +
+				`{"id":"wi-3","name":"Third","priority":3}` +
+				`],"total_count":3}`,
+			wantIDs:   []string{"wi-1", "wi-3"},
+			wantWarns: 1,
+			wantInLog: "work_item_id=wi-2",
+		},
+		{
+			name: "no broken item",
+			body: `{"results":[` +
+				`{"id":"wi-1","name":"First"},` +
+				`{"id":"wi-2","name":"Second"},` +
+				`{"id":"wi-3","name":"Third"}` +
+				`],"total_count":3}`,
+			wantIDs: []string{"wi-1", "wi-2", "wi-3"},
+		},
+		{
+			name:    "broken JSON",
+			body:    `{"results":[{"id":"wi-1"`,
+			wantErr: true,
+		},
+		{
+			name: "no results array",
+			body: `{"total_count":0}`,
+		},
+		{
+			name:    "results is not an array",
+			body:    `{"results":{"id":"wi-1"}}`,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-API-Key") != testutil.FakePlaneAPIKey {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+
+			var buf bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&buf, nil))
+			c := NewClient(srv.URL, testutil.FakePlaneAPIKey, WithClientLogger(logger))
+			items, err := c.ListWorkItems(context.Background(), "ws", "proj-1", "")
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %d items", len(items))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			gotIDs := make([]string, 0, len(items))
+			for _, it := range items {
+				gotIDs = append(gotIDs, it.ID)
+			}
+			if strings.Join(gotIDs, ",") != strings.Join(tt.wantIDs, ",") {
+				t.Errorf("got items %v, want %v", gotIDs, tt.wantIDs)
+			}
+
+			logOut := buf.String()
+			if got := strings.Count(logOut, "level=WARN"); got != tt.wantWarns {
+				t.Errorf("got %d Warn lines, want %d; log:\n%s", got, tt.wantWarns, logOut)
+			}
+			if tt.wantInLog != "" {
+				for _, want := range []string{tt.wantInLog, "project_id=proj-1", "error="} {
+					if !strings.Contains(logOut, want) {
+						t.Errorf("log does not contain %q; log:\n%s", want, logOut)
+					}
+				}
+				if strings.Contains(logOut, `"name":42`) {
+					t.Errorf("log holds the raw JSON of the item; log:\n%s", logOut)
+				}
+			}
+		})
+	}
+}
+
+// mutation pin: WithClientLogger(nil) keeps the default logger, so a work item that does not decode does not panic on a nil logger -> this test fails
+func TestWithClientLoggerNilKeepsDefault(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"id":"wi-1","name":42},{"id":"wi-2","name":"Second"}]}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, testutil.FakePlaneAPIKey, WithClientLogger(nil))
+	if c.logger == nil {
+		t.Fatal("WithClientLogger(nil) left the client with a nil logger")
+	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("ListWorkItems panicked with WithClientLogger(nil): %v", r)
+		}
+	}()
+	items, err := c.ListWorkItems(context.Background(), "ws", "proj-1", "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(items) != 1 || items[0].ID != "wi-2" {
+		t.Errorf("got %+v, want only wi-2", items)
+	}
+}
+
+// mutation pin: an empty body, no "results" key or "results":null is an empty page, not an error -> this test fails
+func TestListWorkItemsEmptyPageIsNotAnError(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "empty body", body: ""},
+		{name: "no results key", body: `{"total_count":0}`},
+		{name: "results is null", body: `{"results":null,"total_count":0}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+
+			c := NewClient(srv.URL, testutil.FakePlaneAPIKey)
+			items, err := c.ListWorkItems(context.Background(), "ws", "proj-1", "")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(items) != 0 {
+				t.Errorf("got %d items, want 0", len(items))
+			}
+		})
+	}
+}
+
+func TestListWorkItemsReadsEveryPage(t *testing.T) {
+	type page struct {
+		items      []WorkItem
+		nextCursor string
+		nextPage   bool
+	}
+	tests := []struct {
+		name         string
+		pages        map[string]page // keyed by the cursor of the request ("" for the first)
+		endless      bool            // server always says there is a next page
+		wantIDs      []string
+		wantRequests int
+		wantCursors  []string
+		wantWarns    int
+	}{
+		{
+			name: "three pages",
+			pages: map[string]page{
+				"":        {items: []WorkItem{{ID: "wi-1"}, {ID: "wi-2"}}, nextCursor: "100:1:0", nextPage: true},
+				"100:1:0": {items: []WorkItem{{ID: "wi-3"}, {ID: "wi-4"}}, nextCursor: "100:2:0", nextPage: true},
+				"100:2:0": {items: []WorkItem{{ID: "wi-5"}}, nextCursor: "100:3:0", nextPage: false},
+			},
+			wantIDs:      []string{"wi-1", "wi-2", "wi-3", "wi-4", "wi-5"},
+			wantRequests: 3,
+			wantCursors:  []string{"", "100:1:0", "100:2:0"},
+		},
+		{
+			name: "one page with next_page_results false",
+			pages: map[string]page{
+				"": {items: []WorkItem{{ID: "wi-1"}}, nextCursor: "100:1:0", nextPage: false},
+			},
+			wantIDs:      []string{"wi-1"},
+			wantRequests: 1,
+			wantCursors:  []string{""},
+		},
+		{
+			name:         "server always has a next page",
+			endless:      true,
+			wantRequests: maxWorkItemPages,
+			wantWarns:    1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var cursors []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if got := q.Get("label"); got != "lbl-abc" {
+					t.Errorf("request %d: label = %q, want %q", len(cursors)+1, got, "lbl-abc")
+				}
+				if got := q.Get("per_page"); got != "100" {
+					t.Errorf("request %d: per_page = %q, want %q", len(cursors)+1, got, "100")
+				}
+				cursor := q.Get("cursor")
+				cursors = append(cursors, cursor)
+
+				var resp paginatedResponse
+				if tt.endless {
+					n := len(cursors)
+					resp = paginatedResponse{
+						Results:         []WorkItem{{ID: "wi-" + strconv.Itoa(n)}},
+						NextCursor:      "100:" + strconv.Itoa(n) + ":0",
+						NextPageResults: true,
+					}
+				} else {
+					p, ok := tt.pages[cursor]
+					if !ok {
+						t.Errorf("unexpected cursor %q", cursor)
+					}
+					resp = paginatedResponse{Results: p.items, NextCursor: p.nextCursor, NextPageResults: p.nextPage}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(resp)
+			}))
+			defer srv.Close()
+
+			var buf bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&buf, nil))
+			c := NewClient(srv.URL, testutil.FakePlaneAPIKey, WithClientLogger(logger))
+			items, err := c.ListWorkItems(context.Background(), "ws", "proj-1", "lbl-abc")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(cursors) != tt.wantRequests {
+				t.Errorf("got %d requests, want %d", len(cursors), tt.wantRequests)
+			}
+			if tt.wantCursors != nil && strings.Join(cursors, ",") != strings.Join(tt.wantCursors, ",") {
+				t.Errorf("got cursors %q, want %q", cursors, tt.wantCursors)
+			}
+
+			gotIDs := make([]string, 0, len(items))
+			for _, it := range items {
+				gotIDs = append(gotIDs, it.ID)
+			}
+			if tt.endless {
+				if len(items) != maxWorkItemPages {
+					t.Errorf("got %d items, want the %d read before the limit", len(items), maxWorkItemPages)
+				}
+			} else if strings.Join(gotIDs, ",") != strings.Join(tt.wantIDs, ",") {
+				t.Errorf("got items %v, want %v", gotIDs, tt.wantIDs)
+			}
+
+			logOut := buf.String()
+			if got := strings.Count(logOut, "level=WARN"); got != tt.wantWarns {
+				t.Errorf("got %d Warn lines, want %d; log:\n%s", got, tt.wantWarns, logOut)
+			}
+			if tt.wantWarns > 0 {
+				for _, want := range []string{"project_id=proj-1", "page_limit=" + strconv.Itoa(maxWorkItemPages)} {
+					if !strings.Contains(logOut, want) {
+						t.Errorf("log does not contain %q; log:\n%s", want, logOut)
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("error on a later page", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("cursor") != "" {
+				http.Error(w, "boom", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(paginatedResponse{
+				Results:         []WorkItem{{ID: "wi-1"}},
+				NextCursor:      "100:1:0",
+				NextPageResults: true,
+			})
+		}))
+		defer srv.Close()
+
+		c := NewClient(srv.URL, testutil.FakePlaneAPIKey)
+		items, err := c.ListWorkItems(context.Background(), "ws", "proj-1", "")
+		if err == nil {
+			t.Fatal("expected error from the second page")
+		}
+		if items != nil {
+			t.Errorf("expected no partial result, got %d items", len(items))
+		}
+	})
 }
 
 func TestGetWorkItem(t *testing.T) {
@@ -486,4 +791,43 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.TriggerLabel != "pilot" {
 		t.Errorf("expected default TriggerLabel pilot, got %s", cfg.TriggerLabel)
 	}
+}
+
+// TestCanary_ClientDoesNotLeakCredential builds the client with the canary as
+// the API key and drives GetWorkItem and AddComment through a failing
+// transport and through an echo server that answers 401 and 500. No error
+// text and no captured log line may hold the canary.
+func TestCanary_ClientDoesNotLeakCredential(t *testing.T) {
+	logBuf := testutil.CaptureSlog(t)
+	ctx := context.Background()
+	var texts []string
+
+	collect := func(err error) {
+		t.Helper()
+		texts = append(texts, testutil.ErrText(t, err))
+	}
+
+	failing := NewClient("https://api.plane.so", testutil.CanaryToken,
+		WithHTTPClient(&http.Client{Transport: testutil.FailingTransport()}))
+	_, err := failing.GetWorkItem(ctx, "ws", "proj", "item-1")
+	collect(err)
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		t.Fatalf("errors.As(err, *url.Error) = false; err = %v", err)
+	}
+	texts = append(texts, urlErr.Error())
+	err = failing.AddComment(ctx, "ws", "proj", "item-1", "<p>hi</p>")
+	collect(err)
+
+	for _, status := range []int{http.StatusUnauthorized, http.StatusInternalServerError} {
+		srv := testutil.EchoServer(t, status)
+		echo := NewClient(srv.URL, testutil.CanaryToken)
+		_, err := echo.GetWorkItem(ctx, "ws", "proj", "item-1")
+		collect(err)
+		err = echo.AddComment(ctx, "ws", "proj", "item-1", "<p>hi</p>")
+		collect(err)
+	}
+
+	texts = append(texts, logBuf.String())
+	testutil.AssertNoCanaryLeak(t, testutil.CanaryToken, texts...)
 }
