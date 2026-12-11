@@ -16,11 +16,11 @@ func DefaultConfig() *Config {
 
 // PullRequest represents a Forgejo/Gitea pull request response.
 type PullRequest struct {
-	ID      int64   `json:"id"`
-	Number  int     `json:"number"`
-	HTMLURL string  `json:"html_url"`
-	Title   string  `json:"title"`
-	State   string  `json:"state"`
+	ID      int64     `json:"id"`
+	Number  int       `json:"number"`
+	HTMLURL string    `json:"html_url"`
+	Title   string    `json:"title"`
+	State   string    `json:"state"`
 	Head    *PRBranch `json:"head,omitempty"`
 	Base    *PRBranch `json:"base,omitempty"`
 }
