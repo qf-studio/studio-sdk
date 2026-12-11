@@ -235,6 +235,11 @@ type RateLimitScheduler interface {
 // PollerDeps provides shared infrastructure to adapter pollers. Consuming
 // applications supply these — the SDK never constructs them itself. All
 // fields except Handler are optional; nil disables the corresponding hook.
+//
+// Not each adapter bridges each field. An adapter ignores a field that its
+// bridge (NewPoller) does not read, with no error. TestPollerDepsBridged
+// (pollerdeps_conformance_test.go) lists each field that each adapter ignores
+// and fails when an adapter drops a field that is not on that list.
 type PollerDeps struct {
 	// ProcessedStore deduplicates issues across restarts.
 	ProcessedStore ProcessedStore
