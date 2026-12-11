@@ -37,7 +37,7 @@ import (
 const integrationsDir = "../integrations"
 
 // pollerDepsHooksOnlyGitHub lists the host hooks that only the github adapter
-// bridges (issue #127).
+// bridges (issue #127). Each adapter bridges Logger.
 var pollerDepsHooksOnlyGitHub = []string{
 	"BoardSyncAuthAlert",
 	"ExecutionChecker",
@@ -65,12 +65,12 @@ var pollerDepsSequentialTuning = []string{
 // no effect. Remove an entry in the change that bridges the field.
 var pollerDepsKnownDrops = map[string][]string{
 	"github":      nil,
-	"gitlab":      joinFields(pollerDepsHooksOnlyGitHub, []string{"Logger"}),
+	"gitlab":      joinFields(pollerDepsHooksOnlyGitHub),
 	"plane":       joinFields(pollerDepsHooksOnlyGitHub, pollerDepsSequentialTuning),
-	"jira":        joinFields(pollerDepsHooksOnlyGitHub, pollerDepsSequentialTuning, []string{"Logger"}),
-	"asana":       joinFields(pollerDepsHooksOnlyGitHub, pollerDepsSequentialTuning, []string{"Logger"}),
-	"linear":      joinFields(pollerDepsHooksOnlyGitHub, pollerDepsSequentialTuning, []string{"Logger"}),
-	"azuredevops": joinFields(pollerDepsHooksOnlyGitHub, pollerDepsSequentialTuning, []string{"Logger"}),
+	"jira":        joinFields(pollerDepsHooksOnlyGitHub, pollerDepsSequentialTuning),
+	"asana":       joinFields(pollerDepsHooksOnlyGitHub, pollerDepsSequentialTuning),
+	"linear":      joinFields(pollerDepsHooksOnlyGitHub, pollerDepsSequentialTuning),
+	"azuredevops": joinFields(pollerDepsHooksOnlyGitHub, pollerDepsSequentialTuning),
 }
 
 func joinFields(groups ...[]string) []string {
