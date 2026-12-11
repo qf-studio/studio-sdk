@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/qf-studio/studio-sdk/sdk/testutil"
@@ -138,4 +139,128 @@ func TestClient_ErrorsDoNotLeakToken(t *testing.T) {
 	}
 
 	testutil.AssertNoCanaryLeak(t, testutil.CanaryToken, texts...)
+}
+
+func TestClient_GetRepo_Success(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/repos/example-org/service" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		_ = json.NewEncoder(w).Encode(Repository{
+			ID:            3,
+			FullName:      "example-org/service",
+			HTMLURL:       "https://forgejo.example.com/example-org/service",
+			DefaultBranch: "main",
+		})
+	}))
+	defer srv.Close()
+
+	c, err := NewClient("tok", "example-org/service", srv.URL)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	repo, err := c.GetRepo(context.Background())
+	if err != nil {
+		t.Fatalf("GetRepo: %v", err)
+	}
+	if repo.FullName != "example-org/service" || repo.DefaultBranch != "main" {
+		t.Fatalf("unexpected repository: %+v", repo)
+	}
+}
+
+// conflictServer answers each POST with 409 and hands each GET of the open PR
+// list to list.
+func conflictServer(t *testing.T, list http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"message":"pull request already exists"}`))
+			return
+		}
+		list(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestClient_CreatePR_ConflictFindsPROnLaterPage(t *testing.T) {
+	var pages []string
+	srv := conflictServer(t, func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		pages = append(pages, page)
+		var prs []PullRequest
+		switch page {
+		case "1", "2":
+			for i := 0; i < openPRPageSize; i++ {
+				prs = append(prs, PullRequest{Head: &PRBranch{Ref: "other"}})
+			}
+		case "3":
+			prs = []PullRequest{{
+				HTMLURL: "https://forgejo.example.com/example-org/service/pulls/120",
+				Head:    &PRBranch{Ref: "pilot/PLANE-2"},
+			}}
+		}
+		_ = json.NewEncoder(w).Encode(prs)
+	})
+
+	c, err := NewClient("tok", "example-org/service", srv.URL)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	got, err := c.CreatePR(context.Background(), "pilot/PLANE-2", "main", "Title", "Body")
+	if err != nil {
+		t.Fatalf("CreatePR: %v", err)
+	}
+	if got != "https://forgejo.example.com/example-org/service/pulls/120" {
+		t.Fatalf("got URL %q, want the PR on page 3", got)
+	}
+	if strings.Join(pages, ",") != "1,2,3" {
+		t.Fatalf("pages read = %v, want 1,2,3", pages)
+	}
+}
+
+func TestClient_CreatePR_ConflictNoMatchReturnsConflict(t *testing.T) {
+	requests := 0
+	srv := conflictServer(t, func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		prs := []PullRequest{}
+		if r.URL.Query().Get("page") == "1" {
+			prs = append(prs, PullRequest{Head: &PRBranch{Ref: "other"}})
+		}
+		_ = json.NewEncoder(w).Encode(prs)
+	})
+
+	c, err := NewClient("tok", "example-org/service", srv.URL)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	_, err = c.CreatePR(context.Background(), "pilot/PLANE-2", "main", "Title", "Body")
+	var ae *apiError
+	if !errors.As(err, &ae) || ae.statusCode != http.StatusConflict {
+		t.Fatalf("err = %v, want the 409 API error", err)
+	}
+	if requests != 2 {
+		t.Fatalf("list requests = %d, want 2 (stop at the empty page)", requests)
+	}
+}
+
+func TestClient_CreatePR_ConflictLookupErrorIsReported(t *testing.T) {
+	srv := conflictServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"message":"lookup exploded"}`))
+	})
+
+	c, err := NewClient("tok", "example-org/service", srv.URL)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	_, err = c.CreatePR(context.Background(), "pilot/PLANE-2", "main", "Title", "Body")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	text := err.Error()
+	if !strings.Contains(text, "status 409") || !strings.Contains(text, "status 500") || !strings.Contains(text, "lookup exploded") {
+		t.Fatalf("error must carry the 409 error and the lookup error, got: %v", err)
+	}
 }

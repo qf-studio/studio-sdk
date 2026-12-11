@@ -46,8 +46,9 @@ sdk/
     skipreason/    # Shared poller skip-reason constants + metrics interface
     text/          # Untrusted-text sanitization (anti prompt-injection)
   integrations/    # One package per connector
-    asana/  azuredevops/  discord/  github/  gitlab/
-    jira/   linear/       plane/    slack/   telegram/
+    asana/  azuredevops/  discord/  forgejo/  github/
+    gitlab/ jira/         linear/   plane/    slack/
+    telegram/
 ```
 
 ## Connectors
@@ -61,6 +62,7 @@ sdk/
 | `jira`        | issue tracker | poll + webhook       | ✅     |
 | `asana`       | issue tracker | poll + webhook       | ✅     |
 | `plane`       | issue tracker | poll                 | ✅     |
+| `forgejo`     | code host     | REST (PR creation)   | ✅     |
 | `telegram`    | chat          | long-poll            | ✅     |
 | `slack`       | chat          | Socket Mode (WS)     | ✅     |
 | `discord`     | chat          | Gateway (WS)         | ✅     |
