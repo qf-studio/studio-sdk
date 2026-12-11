@@ -99,6 +99,9 @@ func (a *Adapter) newWorkspacePoller(ws *WorkspaceConfig, deps core.PollerDeps) 
 	if deps.ProcessedStore != nil {
 		opts = append(opts, WithProcessedStore(deps.ProcessedStore))
 	}
+	if deps.Logger != nil {
+		opts = append(opts, WithPollerLogger(deps.Logger))
+	}
 	if deps.MaxConcurrent > 0 {
 		opts = append(opts, WithMaxConcurrent(deps.MaxConcurrent))
 	}
