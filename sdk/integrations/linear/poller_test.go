@@ -367,6 +367,7 @@ func TestPoller_OnPRCreated(t *testing.T) {
 	var prCallbackCalled int32
 	var capturedPRNumber int
 	var capturedPRURL string
+	var capturedIssueNodeID string
 
 	poller := NewPoller(nil, config, 30*time.Second,
 		WithOnLinearIssue(func(ctx context.Context, issue *Issue) (*IssueResult, error) {
@@ -382,6 +383,7 @@ func TestPoller_OnPRCreated(t *testing.T) {
 			atomic.AddInt32(&prCallbackCalled, 1)
 			capturedPRNumber = prNumber
 			capturedPRURL = prURL
+			capturedIssueNodeID = issueNodeID
 		}),
 	)
 
@@ -401,6 +403,10 @@ func TestPoller_OnPRCreated(t *testing.T) {
 	}
 	if capturedPRURL != "https://github.com/org/repo/pull/42" {
 		t.Errorf("PRURL = %q, want %q", capturedPRURL, "https://github.com/org/repo/pull/42")
+	}
+	// The callback gets the issue ID (UUID), not the identifier ("TST-1").
+	if capturedIssueNodeID != "issue-1" {
+		t.Errorf("issueNodeID = %q, want the issue ID %q", capturedIssueNodeID, "issue-1")
 	}
 }
 

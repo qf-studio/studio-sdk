@@ -334,7 +334,9 @@ func (p *Poller) processIssueAsync(ctx context.Context, issue *Issue) {
 	}
 
 	if result != nil && result.PRNumber > 0 && p.OnPRCreated != nil {
-		p.OnPRCreated(result.PRNumber, result.PRURL, 0, result.HeadSHA, result.BranchName, issue.Identifier)
+		// issue.ID (the UUID), not issue.Identifier: the PR event must carry the
+		// same ID as the IssueEvent of the run, so a host can match the two.
+		p.OnPRCreated(result.PRNumber, result.PRURL, 0, result.HeadSHA, result.BranchName, issue.ID)
 	}
 }
 

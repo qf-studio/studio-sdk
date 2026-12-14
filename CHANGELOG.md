@@ -8,6 +8,13 @@ project is `v0.x`, so breaking changes may still land in minor releases.
 
 ### Fixed
 
+- **linear**: `PRCreatedEvent.IssueID` now carries the Linear issue UUID, the
+  same value as `IssueEvent.IssueID` of the run. Before, it carried the
+  identifier (`ENG-123`), so a host could not match the PR event to the issue
+  event on Linear. **Behavior change**: the last argument of the
+  `WithOnPRCreated` callback (`issueNodeID`) is the UUID too. A host that keyed
+  on the identifier must read it from `IssueEvent.SequenceID`. (GH-127)
+
 - **github/poller**: `hasMergedWork` no longer marks an issue done from an
   unrelated merged PR whose title merely contains the bare issue number
   (e.g. `GH-162: ... $299` matching issue #299). `SearchMergedPRsForIssue`
