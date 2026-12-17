@@ -362,3 +362,65 @@ func TestAdapter_NewPoller_SingleWorkspaceDirect(t *testing.T) {
 		t.Errorf("interval = %v, want the workspace override 90s", p.interval)
 	}
 }
+
+// TestAdapter_PRCreatedEventCarriesIssueEventID runs one issue through the
+// poller that the adapter builds. The PRCreatedEvent must carry the same
+// IssueID as the IssueEvent of the run (the Linear UUID), not the identifier
+// ("ENG-123"), so a host can match the two events (issue #127).
+func TestAdapter_PRCreatedEventCarriesIssueEventID(t *testing.T) {
+	cfg := &Config{
+		Enabled: true,
+		Workspaces: []*WorkspaceConfig{
+			{
+				Name:         "test",
+				APIKey:       testutil.FakeLinearToken,
+				TeamID:       "TEAM1",
+				TriggerLabel: "pilot",
+			},
+		},
+	}
+
+	var issueEv core.IssueEvent
+	var prEv core.PRCreatedEvent
+	var prCalls int
+
+	deps := core.PollerDeps{
+		Handler: core.IssueHandlerFunc(func(_ context.Context, ev core.IssueEvent) (*core.IssueResult, error) {
+			issueEv = ev
+			return &core.IssueResult{
+				Success:    true,
+				PRNumber:   42,
+				PRURL:      "https://github.com/org/repo/pull/42",
+				HeadSHA:    "abc123",
+				BranchName: "pilot/ENG-123",
+			}, nil
+		}),
+		OnPRCreated: func(ev core.PRCreatedEvent) {
+			prCalls++
+			prEv = ev
+		},
+	}
+
+	p, ok := New(cfg).NewPoller(deps).(*Poller)
+	if !ok {
+		t.Fatal("NewPoller did not return *Poller for a single workspace")
+	}
+
+	const uuid = "9cfb482a-81e3-4154-b5b9-2c805e70a02d"
+	issue := &Issue{ID: uuid, Identifier: "ENG-123", Title: "Test Issue"}
+
+	p.semaphore <- struct{}{}
+	p.activeWg.Add(1)
+	go p.processIssueAsync(context.Background(), issue)
+	p.activeWg.Wait()
+
+	if prCalls != 1 {
+		t.Fatalf("OnPRCreated called %d times, want 1", prCalls)
+	}
+	if issueEv.IssueID != uuid {
+		t.Errorf("IssueEvent.IssueID = %q, want %q", issueEv.IssueID, uuid)
+	}
+	if prEv.IssueID != issueEv.IssueID {
+		t.Errorf("PRCreatedEvent.IssueID = %q, IssueEvent.IssueID = %q; the two must be equal", prEv.IssueID, issueEv.IssueID)
+	}
+}
