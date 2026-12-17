@@ -4,10 +4,10 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/qf-studio/studio-sdk.svg)](https://pkg.go.dev/github.com/qf-studio/studio-sdk)
 
 Reusable Go connectors for issue trackers (GitHub, GitLab, Azure DevOps, Linear,
-Jira, Asana, Plane) and chat platforms (Slack, Telegram, Discord), behind one
+Jira, Asana, Plane), the code host Forgejo, and chat platforms (Slack, Telegram, Discord), behind one
 small contract surface. Wire any of them into a Go service the same way.
 
-> **Status:** `v0.x` — all 10 connectors shipped. The public API is unstable;
+> **Status:** `v0.x` — all 11 connectors shipped. The public API is unstable;
 > breaking changes are allowed until `v1.0.0` and are noted in release notes.
 
 ## Design principles
