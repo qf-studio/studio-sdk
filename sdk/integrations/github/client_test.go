@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -343,8 +344,8 @@ func TestUpdateIssueState(t *testing.T) {
 					t.Fatalf("failed to decode body: %v", err)
 				}
 
-				if body["state"] != tt.state {
-					t.Errorf("expected state %s, got %s", tt.state, body["state"])
+				if want := map[string]string{"state": tt.state}; !maps.Equal(body, want) {
+					t.Errorf("body = %v, want %v", body, want)
 				}
 
 				w.WriteHeader(tt.statusCode)
@@ -356,6 +357,56 @@ func TestUpdateIssueState(t *testing.T) {
 
 			if (err != nil) != tt.wantErr {
 				t.Errorf("UpdateIssueState() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestUpdateIssueStateWithReason(t *testing.T) {
+	tests := []struct {
+		name       string
+		reason     string
+		statusCode int
+		wantErr    bool
+	}{
+		{name: "not planned", reason: StateReasonNotPlanned, statusCode: http.StatusOK},
+		{name: "completed", reason: StateReasonCompleted, statusCode: http.StatusOK},
+		{name: "not found", reason: StateReasonNotPlanned, statusCode: http.StatusNotFound, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requests := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				if r.Method != http.MethodPatch {
+					t.Errorf("method = %s, want PATCH", r.Method)
+				}
+				if want := "/repos/owner/repo/issues/42"; r.URL.Path != want {
+					t.Errorf("path = %s, want %s", r.URL.Path, want)
+				}
+
+				var body map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("failed to decode body: %v", err)
+				}
+				want := map[string]string{"state": "closed", "state_reason": tt.reason}
+				if !maps.Equal(body, want) {
+					t.Errorf("body = %v, want %v", body, want)
+				}
+
+				w.WriteHeader(tt.statusCode)
+			}))
+			defer server.Close()
+
+			client := NewClientWithBaseURL(testutil.FakeGitHubToken, server.URL)
+			err := client.UpdateIssueStateWithReason(context.Background(), "owner", "repo", 42, StateClosed, tt.reason)
+
+			if (err != nil) != tt.wantErr {
+				t.Errorf("UpdateIssueStateWithReason() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if requests != 1 {
+				t.Errorf("requests = %d, want 1", requests)
 			}
 		})
 	}
@@ -1340,6 +1391,12 @@ func TestStateConstants(t *testing.T) {
 	}
 	if StateClosed != "closed" {
 		t.Errorf("StateClosed = %s, want 'closed'", StateClosed)
+	}
+	if StateReasonCompleted != "completed" {
+		t.Errorf("StateReasonCompleted = %s, want 'completed'", StateReasonCompleted)
+	}
+	if StateReasonNotPlanned != "not_planned" {
+		t.Errorf("StateReasonNotPlanned = %s, want 'not_planned'", StateReasonNotPlanned)
 	}
 }
 

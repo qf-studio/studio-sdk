@@ -91,6 +91,13 @@ const (
 	StateClosed = "closed"
 )
 
+// Close reasons, the values GitHub takes in the state_reason field when an
+// issue is closed. GitHub stores a close that sends no reason as completed.
+const (
+	StateReasonCompleted  = "completed"
+	StateReasonNotPlanned = "not_planned"
+)
+
 // Label names used by the host
 const (
 	LabelPilot              = "pilot"

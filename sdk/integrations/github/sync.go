@@ -292,13 +292,55 @@ func (s *SyncClient) UpdateFields(ctx context.Context, nativeID string, fields c
 	return s.toSnapshot(owner, repo, &issue), nil
 }
 
-// TransitionState moves nativeID to providerState ("open" or "closed").
+// stateReasonSeparator joins the state and the close reason in a provider
+// state such as "closed+not_planned".
+const stateReasonSeparator = "+"
+
+// ProviderStateWithReason builds the provider state SyncClient.TransitionState
+// accepts for a close with a reason, e.g. "closed+not_planned" from
+// StateClosed and StateReasonNotPlanned. It does not validate its arguments;
+// TransitionState rejects a combination it does not support.
+func ProviderStateWithReason(state, reason string) string {
+	return state + stateReasonSeparator + reason
+}
+
+// parseProviderState splits providerState into its state and close reason.
+// A value without a separator is returned as the state with an empty reason.
+// With a separator, only a closed state with a known close reason is valid.
+func parseProviderState(providerState string) (state, reason string, err error) {
+	state, reason, found := strings.Cut(providerState, stateReasonSeparator)
+	if !found {
+		return providerState, "", nil
+	}
+	if state != StateClosed {
+		return "", "", fmt.Errorf("invalid provider state %q: only %q takes a reason", providerState, StateClosed)
+	}
+	if reason != StateReasonCompleted && reason != StateReasonNotPlanned {
+		return "", "", fmt.Errorf("invalid provider state %q: reason must be %q or %q", providerState, StateReasonCompleted, StateReasonNotPlanned)
+	}
+	return state, reason, nil
+}
+
+// TransitionState moves nativeID to providerState: "open", "closed", or a
+// close with a reason, "closed+completed" or "closed+not_planned" (see
+// ProviderStateWithReason). Any other value with a plus sign is an error and
+// sends no request.
+//
+// GitHub stores a close with no reason as completed. The reason can also be
+// sent for an issue that is already closed: it replaces the stored reason.
 func (s *SyncClient) TransitionState(ctx context.Context, nativeID, providerState string) error {
 	owner, repo, number, err := s.parseNativeID(nativeID)
 	if err != nil {
 		return err
 	}
-	return s.client.UpdateIssueState(ctx, owner, repo, number, providerState)
+	state, reason, err := parseProviderState(providerState)
+	if err != nil {
+		return err
+	}
+	if reason == "" {
+		return s.client.UpdateIssueState(ctx, owner, repo, number, state)
+	}
+	return s.client.UpdateIssueStateWithReason(ctx, owner, repo, number, state, reason)
 }
 
 // hasCommentMarker scans nativeID's comments for marker, paginating
