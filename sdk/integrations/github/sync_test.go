@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -333,20 +334,74 @@ func TestSyncClient_UpdateFields_InvalidType(t *testing.T) {
 }
 
 func TestSyncClient_TransitionState(t *testing.T) {
-	var gotBody map[string]string
-	client := newTestSyncClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPatch {
-			t.Errorf("method = %s, want PATCH", r.Method)
-		}
-		_ = json.NewDecoder(r.Body).Decode(&gotBody)
-		w.WriteHeader(http.StatusOK)
-	})
-
-	if err := client.TransitionState(context.Background(), "5", "closed"); err != nil {
-		t.Fatalf("TransitionState() error = %v", err)
+	tests := []struct {
+		name          string
+		providerState string
+		wantBody      map[string]string
+	}{
+		{"open", "open", map[string]string{"state": "open"}},
+		{"closed", "closed", map[string]string{"state": "closed"}},
+		{"closed as not planned", "closed+not_planned", map[string]string{"state": "closed", "state_reason": "not_planned"}},
+		{"closed as completed", "closed+completed", map[string]string{"state": "closed", "state_reason": "completed"}},
+		{"helper not planned", ProviderStateWithReason(StateClosed, StateReasonNotPlanned), map[string]string{"state": "closed", "state_reason": "not_planned"}},
+		{"helper completed", ProviderStateWithReason(StateClosed, StateReasonCompleted), map[string]string{"state": "closed", "state_reason": "completed"}},
 	}
-	if gotBody["state"] != "closed" {
-		t.Errorf("state = %q, want %q", gotBody["state"], "closed")
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requests := 0
+			var gotBody map[string]string
+			client := newTestSyncClient(t, func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				if r.Method != http.MethodPatch {
+					t.Errorf("method = %s, want PATCH", r.Method)
+				}
+				if want := "/repos/owner/repo/issues/5"; r.URL.Path != want {
+					t.Errorf("path = %s, want %s", r.URL.Path, want)
+				}
+				if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+					t.Errorf("failed to decode body: %v", err)
+				}
+				w.WriteHeader(http.StatusOK)
+			})
+
+			if err := client.TransitionState(context.Background(), "5", tt.providerState); err != nil {
+				t.Fatalf("TransitionState() error = %v", err)
+			}
+			if requests != 1 {
+				t.Errorf("requests = %d, want 1", requests)
+			}
+			if !maps.Equal(gotBody, tt.wantBody) {
+				t.Errorf("body = %v, want %v", gotBody, tt.wantBody)
+			}
+		})
+	}
+}
+
+// TestSyncClient_TransitionState_InvalidReason verifies an unsupported state
+// and reason combination fails before any request, naming the value.
+func TestSyncClient_TransitionState_InvalidReason(t *testing.T) {
+	for _, providerState := range []string{
+		"open+not_planned",
+		"closed+other",
+		"closed+",
+		"+completed",
+		"closed+reopened",
+		"closed+completed+not_planned",
+	} {
+		t.Run(providerState, func(t *testing.T) {
+			client := newTestSyncClient(t, func(w http.ResponseWriter, r *http.Request) {
+				t.Error("API should not be called for an invalid provider state")
+			})
+
+			err := client.TransitionState(context.Background(), "5", providerState)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if !strings.Contains(err.Error(), strconv.Quote(providerState)) {
+				t.Errorf("error %q does not name the value %q", err, providerState)
+			}
+		})
 	}
 }
 

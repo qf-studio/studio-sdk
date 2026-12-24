@@ -6,6 +6,14 @@ project is `v0.x`, so breaking changes may still land in minor releases.
 
 ## [Unreleased]
 
+### Added
+
+- **github**: An issue can be closed with a reason. The new
+  `Client.UpdateIssueStateWithReason` sends `state` and `state_reason` in one
+  request, and `SyncClient.TransitionState` also accepts `closed+not_planned`
+  and `closed+completed` (build them with `ProviderStateWithReason` and the
+  `StateReasonNotPlanned` / `StateReasonCompleted` constants). (GH-202)
+
 ### Fixed
 
 - **linear**: `PRCreatedEvent.IssueID` now carries the Linear issue UUID, the

@@ -432,10 +432,22 @@ func (c *Client) RemoveLabel(ctx context.Context, owner, repo string, number int
 	return nil
 }
 
-// UpdateIssueState updates an issue's state (open/closed)
+// UpdateIssueState updates an issue's state (open/closed). It sends no reason,
+// so GitHub stores a close as completed; use UpdateIssueStateWithReason to
+// close an issue with another reason.
 func (c *Client) UpdateIssueState(ctx context.Context, owner, repo string, number int, state string) error {
 	path := fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number)
 	reqBody := map[string]string{"state": state}
+	return c.doRequest(ctx, http.MethodPatch, path, reqBody, nil)
+}
+
+// UpdateIssueStateWithReason updates an issue's state together with the reason
+// for it (StateReasonCompleted or StateReasonNotPlanned) in one request. The
+// reason can also be sent for an issue that is already closed: it replaces the
+// stored reason. The values are passed to GitHub as given.
+func (c *Client) UpdateIssueStateWithReason(ctx context.Context, owner, repo string, number int, state, reason string) error {
+	path := fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number)
+	reqBody := map[string]string{"state": state, "state_reason": reason}
 	return c.doRequest(ctx, http.MethodPatch, path, reqBody, nil)
 }
 
