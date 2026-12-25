@@ -926,8 +926,10 @@ func groupByOverlappingScope(candidates []*Issue) [][]*Issue {
 	return result
 }
 
-// filePathPattern matches file paths with common source-code extensions.
-var filePathPattern = regexp.MustCompile(`\b((?:[\w\-]+/)+[\w\-]+\.(?:go|py|ts|tsx|js|jsx|rs|java|rb|css|scss|html|yaml|yml|json|toml|sql|sh|md))\b`)
+// filePathPattern matches file paths with common source-code extensions. The
+// file name can have more than one dot, as in web/src/chart/Axis.test.tsx; two
+// dots in a row end a name.
+var filePathPattern = regexp.MustCompile(`\b((?:[\w\-]+/)+[\w\-]+(?:\.[\w\-]+)*\.(?:go|py|ts|tsx|js|jsx|rs|java|rb|css|scss|html|yaml|yml|json|toml|sql|sh|md))\b`)
 
 // dirOnlyPattern matches directory-only references ending with a slash.
 var dirOnlyPattern = regexp.MustCompile(`\b((?:[\w\-]+/)+[\w\-]+/)(?:\s|$|[),;:"'])`)

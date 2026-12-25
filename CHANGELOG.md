@@ -16,6 +16,11 @@ project is `v0.x`, so breaking changes may still land in minor releases.
 
 ### Fixed
 
+- **github/poller**: The overlap check now sees a path whose file name has more
+  than one dot, such as `web/src/chart/Axis.test.tsx`. Before, it found no
+  directory for such a path, so two issues that name only test files of one
+  directory could run at the same time. (GH-205)
+
 - **github**: `Client.ListCheckRuns` now reads all pages (100 per page). Before,
   it read only the first 30 check runs of a commit, so a required or failed
   check after them was lost. An error on any page fails the whole call, and a
