@@ -648,16 +648,31 @@ func (c *Client) GetCombinedStatus(ctx context.Context, owner, repo, sha string)
 	return &status, nil
 }
 
-// ListCheckRuns lists check runs for a commit SHA
+// ListCheckRuns lists all check runs for a commit SHA.
+// Results are paginated at 100 per page and merged into one response, whose
+// TotalCount is the total_count of the last page read. An error on any page is
+// returned as is, with no partial list. At most 10 pages are read: a commit
+// with more check runs is an error, because a truncated list could hide a
+// failed check.
 func (c *Client) ListCheckRuns(ctx context.Context, owner, repo, sha string) (*CheckRunsResponse, error) {
-	path := fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs", owner, repo, sha)
+	const perPage = 100
+	const maxPages = 10
 
-	var result CheckRunsResponse
-	if err := c.doRequest(ctx, http.MethodGet, path, nil, &result); err != nil {
-		return nil, err
+	all := &CheckRunsResponse{CheckRuns: []CheckRun{}}
+	for page := 1; page <= maxPages; page++ {
+		path := fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs?per_page=%d&page=%d", owner, repo, sha, perPage, page)
+		var batch CheckRunsResponse
+		if err := c.doRequest(ctx, http.MethodGet, path, nil, &batch); err != nil {
+			return nil, err
+		}
+		all.TotalCount = batch.TotalCount
+		all.CheckRuns = append(all.CheckRuns, batch.CheckRuns...)
+		if len(batch.CheckRuns) < perPage || len(all.CheckRuns) >= all.TotalCount {
+			return all, nil
+		}
 	}
-
-	return &result, nil
+	return nil, fmt.Errorf("too many check runs for commit %s: read %d of %d in %d pages",
+		sha, len(all.CheckRuns), all.TotalCount, maxPages)
 }
 
 // ApprovePullRequest creates an approval review on a PR
