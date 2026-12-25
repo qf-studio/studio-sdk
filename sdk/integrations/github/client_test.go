@@ -1686,6 +1686,136 @@ func TestListCheckRuns(t *testing.T) {
 	}
 }
 
+// checkRunsPageServer serves total check runs (IDs 1..total) in pages of 100
+// and records the query of each request. A page listed in failures answers 403
+// with that body instead.
+func checkRunsPageServer(t *testing.T, total int, failures map[int]string) (*Client, *[]string) {
+	t.Helper()
+	var queries []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/owner/repo/commits/abc123/check-runs" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		queries = append(queries, r.URL.RawQuery)
+		page := len(queries)
+		if body, ok := failures[page]; ok {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		resp := CheckRunsResponse{TotalCount: total, CheckRuns: []CheckRun{}}
+		for id := (page-1)*100 + 1; id <= min(page*100, total); id++ {
+			resp.CheckRuns = append(resp.CheckRuns, CheckRun{ID: int64(id), Name: fmt.Sprintf("check-%d", id)})
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	t.Cleanup(server.Close)
+	return NewClientWithBaseURL(testutil.FakeGitHubToken, server.URL), &queries
+}
+
+func TestListCheckRuns_Pagination(t *testing.T) {
+	tests := []struct {
+		name         string
+		total        int
+		wantRequests int
+	}{
+		{name: "250 runs on three pages", total: 250, wantRequests: 3},
+		{name: "exactly one full page", total: 100, wantRequests: 1},
+		{name: "exactly ten full pages", total: 1000, wantRequests: 10},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, queries := checkRunsPageServer(t, tt.total, nil)
+			result, err := client.ListCheckRuns(context.Background(), "owner", "repo", "abc123")
+			if err != nil {
+				t.Fatalf("ListCheckRuns() error = %v", err)
+			}
+			if result.TotalCount != tt.total {
+				t.Errorf("result.TotalCount = %d, want %d", result.TotalCount, tt.total)
+			}
+			if len(result.CheckRuns) != tt.total {
+				t.Fatalf("got %d check runs, want %d", len(result.CheckRuns), tt.total)
+			}
+			for i, run := range result.CheckRuns {
+				if run.ID != int64(i+1) {
+					t.Fatalf("CheckRuns[%d].ID = %d, want %d", i, run.ID, i+1)
+				}
+			}
+			if len(*queries) != tt.wantRequests {
+				t.Errorf("got %d requests, want %d", len(*queries), tt.wantRequests)
+			}
+			for i, query := range *queries {
+				if want := fmt.Sprintf("per_page=100&page=%d", i+1); query != want {
+					t.Errorf("request %d query = %q, want %q", i+1, query, want)
+				}
+			}
+		})
+	}
+}
+
+func TestListCheckRuns_ErrorOnLaterPage(t *testing.T) {
+	tests := []struct {
+		name          string
+		body          string
+		wantRateLimit bool
+	}{
+		{name: "forbidden", body: `{"message":"Resource not accessible by integration"}`},
+		{name: "rate limited", body: `{"message":"API rate limit exceeded"}`, wantRateLimit: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			firstClient, _ := checkRunsPageServer(t, 250, map[int]string{1: tt.body})
+			_, firstErr := firstClient.ListCheckRuns(context.Background(), "owner", "repo", "abc123")
+			if firstErr == nil {
+				t.Fatal("expected an error for a 403 on page 1")
+			}
+
+			client, queries := checkRunsPageServer(t, 250, map[int]string{2: tt.body})
+			result, err := client.ListCheckRuns(context.Background(), "owner", "repo", "abc123")
+			if err == nil {
+				t.Fatal("expected an error for a 403 on page 2")
+			}
+			if result != nil {
+				t.Errorf("got a partial list of %d check runs, want nil", len(result.CheckRuns))
+			}
+			if len(*queries) != 2 {
+				t.Errorf("got %d requests, want 2", len(*queries))
+			}
+			if got, want := fmt.Sprintf("%T: %v", err, err), fmt.Sprintf("%T: %v", firstErr, firstErr); got != want {
+				t.Errorf("page 2 error = %s, want the page 1 error %s", got, want)
+			}
+			if !strings.Contains(err.Error(), "403") {
+				t.Errorf("error %q does not carry the status 403", err)
+			}
+			var rlErr *RateLimitError
+			if errors.As(err, &rlErr) != tt.wantRateLimit {
+				t.Errorf("errors.As(*RateLimitError) = %v, want %v", !tt.wantRateLimit, tt.wantRateLimit)
+			}
+		})
+	}
+}
+
+func TestListCheckRuns_TooManyPages(t *testing.T) {
+	client, queries := checkRunsPageServer(t, 1500, nil)
+	result, err := client.ListCheckRuns(context.Background(), "owner", "repo", "abc123")
+	if err == nil {
+		t.Fatal("expected an error when check runs remain after 10 pages")
+	}
+	if result != nil {
+		t.Errorf("got a partial list of %d check runs, want nil", len(result.CheckRuns))
+	}
+	if len(*queries) != 10 {
+		t.Errorf("got %d requests, want 10", len(*queries))
+	}
+	for _, want := range []string{"abc123", "1000", "1500"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+}
+
 func TestApprovePullRequest(t *testing.T) {
 	tests := []struct {
 		name       string

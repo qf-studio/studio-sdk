@@ -16,6 +16,12 @@ project is `v0.x`, so breaking changes may still land in minor releases.
 
 ### Fixed
 
+- **github**: `Client.ListCheckRuns` now reads all pages (100 per page). Before,
+  it read only the first 30 check runs of a commit, so a required or failed
+  check after them was lost. An error on any page fails the whole call, and a
+  commit with more than 1000 check runs is an error, not a partial list.
+  (GH-204)
+
 - **linear**: `PRCreatedEvent.IssueID` now carries the Linear issue UUID, the
   same value as `IssueEvent.IssueID` of the run. Before, it carried the
   identifier (`ENG-123`), so a host could not match the PR event to the issue
